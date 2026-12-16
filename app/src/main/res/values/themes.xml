@@ -1,0 +1,7 @@
+<resources>
+    <style name="Theme.TrainingTracker" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorAccent">#31708E</item>
+        <item name="android:windowBackground">#F7F9FB</item>
+        <item name="android:colorBackground">#F7F9FB</item>
+    </style>
+</resources>
