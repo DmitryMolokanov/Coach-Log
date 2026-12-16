@@ -58,6 +58,8 @@ private enum class Screen(val title: String) {
     CLIENTS("Клиенты")
 }
 
+private const val backupTitle = "Резервное копирование"
+
 private val mist = Color(0xFFF7F9FB)
 private val paleBlue = Color(0xFF8FC1E3)
 private val mediumBlue = Color(0xFF5085A5)
@@ -136,18 +138,23 @@ private fun Tracker(store: LedgerStore, initial: Ledger) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var ledger by remember { mutableStateOf(initial) }
-    val pagerState = rememberPagerState(pageCount = { Screen.entries.size })
+    val screenCount = Screen.entries.size
+    val pagerState = key("cyclic-pager") {
+        rememberPagerState(initialPage = (Int.MAX_VALUE / 2 / screenCount) * screenCount) { Int.MAX_VALUE }
+    }
     val pageStateHolder = rememberSaveableStateHolder()
-    val screen = Screen.entries[pagerState.currentPage]
+    val screen = Screen.entries[pagerState.currentPage % screenCount]
     var dayText by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
     val day = LocalDate.parse(dayText)
     var picker by rememberSaveable { mutableStateOf(false) }
     var statisticsClientId by rememberSaveable { mutableStateOf<String?>(null) }
     val statisticsClient = ledger.clients.firstOrNull { it.id == statisticsClientId }
-    val showingDetail = picker || statisticsClient != null
+    var showingBackup by rememberSaveable { mutableStateOf(false) }
+    val showingDetail = picker || statisticsClient != null || showingBackup
     val closeDetail: () -> Unit = {
         picker = false
         statisticsClientId = null
+        showingBackup = false
     }
     var visitEditor by remember { mutableStateOf<Pair<Client, Visit?>?>(null) }
     var clientEditor by remember { mutableStateOf<Client?>(null) }
@@ -157,7 +164,6 @@ private fun Tracker(store: LedgerStore, initial: Ledger) {
     var archive by remember { mutableStateOf<Client?>(null) }
     var removeVisit by remember { mutableStateOf<Visit?>(null) }
     var pendingRestore by remember { mutableStateOf<Ledger?>(null) }
-    var backupMenu by remember { mutableStateOf(false) }
     val drawer = rememberDrawerState(DrawerValue.Closed)
 
     fun notify(message: String) = Toast.makeText(context, message, Toast.LENGTH_LONG).show()
@@ -210,13 +216,26 @@ private fun Tracker(store: LedgerStore, initial: Ledger) {
                             onClick = {
                                 closeDetail()
                                 scope.launch {
-                                    pagerState.scrollToPage(destination.ordinal)
+                                    val page = pagerState.currentPage
+                                    val forward = (destination.ordinal - page % screenCount + screenCount) % screenCount
+                                    val offset = if (forward <= screenCount / 2) forward else forward - screenCount
+                                    pagerState.scrollToPage(page + offset)
                                     drawer.close()
                                 }
                             },
                             modifier = Modifier.padding(horizontal = 12.dp)
                         )
                     }
+                    NavigationDrawerItem(
+                        label = { Text(backupTitle) },
+                        selected = showingBackup,
+                        onClick = {
+                            closeDetail()
+                            showingBackup = true
+                            scope.launch { drawer.close() }
+                        },
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    )
                 }
             }
         }) {
@@ -226,6 +245,7 @@ private fun Tracker(store: LedgerStore, initial: Ledger) {
                         Text(when {
                             picker -> "Добавить клиента"
                             statisticsClient != null -> "Статистика клиента"
+                            showingBackup -> backupTitle
                             else -> screen.title
                         })
                     },
@@ -233,24 +253,27 @@ private fun Tracker(store: LedgerStore, initial: Ledger) {
                             if (showingDetail) TextButton(onClick = closeDetail) { Text("Назад") }
                         },
                         actions = {
-                            if (screen == Screen.CLIENTS && !showingDetail) Box {
-                                TextButton(onClick = { backupMenu = true }) { Text("Копия") }
-                                DropdownMenu(backupMenu, { backupMenu = false }) {
-                                    DropdownMenuItem(text = { Text("Сохранить резервную копию") }, onClick = {
-                                        backupMenu = false
-                                        export.launch("Тренировки-${LocalDate.now()}.json")
-                                    })
-                                    DropdownMenuItem(text = { Text("Восстановить из копии") }, onClick = {
-                                        backupMenu = false
-                                        import.launch(arrayOf("application/json", "application/octet-stream", "text/plain"))
-                                    })
-                                }
-                            }
                             TextButton(onClick = { scope.launch { drawer.open() } }) { Text("Меню") }
                         })
                 }) { padding ->
                     val modifier = Modifier.fillMaxSize().padding(padding)
-                    if (picker) {
+                    if (showingBackup) {
+                        Column(
+                            modifier.verticalScroll(rememberScrollState()).padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text("Копия включает клиентов, фотографии, тарифы, посещения и оплаты. Статистика восстанавливается по истории посещений.")
+                            Button(
+                                colors = accentButtonColors(),
+                                onClick = { export.launch("Coach Log-${LocalDate.now()}.json") },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Сохранить резервную копию") }
+                            OutlinedButton(
+                                onClick = { import.launch(arrayOf("application/json", "application/octet-stream", "text/plain")) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) { Text("Восстановить из копии") }
+                        }
+                    } else if (picker) {
                         Column(modifier) {
                             OutlinedButton(
                                 onClick = createClient,
@@ -277,10 +300,11 @@ private fun Tracker(store: LedgerStore, initial: Ledger) {
                             Statistics(clientVisits, exitOnSwipe, clientName = statisticsClient.name)
                         }
                     } else {
-                        pageStateHolder.SaveableStateProvider("main-pages") {
-                            HorizontalPager(state = pagerState, modifier = modifier, userScrollEnabled = drawer.isClosed) { page ->
+                        HorizontalPager(state = pagerState, modifier = modifier, userScrollEnabled = drawer.isClosed) { page ->
+                            val destination = Screen.entries[page % screenCount]
+                            pageStateHolder.SaveableStateProvider(destination.name) {
                                 val pageModifier = Modifier.fillMaxSize()
-                                when (Screen.entries[page]) {
+                                when (destination) {
                                     Screen.WORKOUTS -> Workout(
                                         ledger, day, pageModifier, { dayText = it.toString() },
                                         { picker = true }, createClient, { client, visit -> visitEditor = client to visit },
