@@ -24,10 +24,27 @@ import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
+import java.time.temporal.IsoFields
 import java.util.Locale
 
 private enum class Period(val label: String) {
     DAY("День"), WEEK("Неделя"), MONTH("Месяц"), QUARTER("Квартал"), YEAR("Год"), CUSTOM("Диапазон")
+}
+
+private enum class QuarterMode(val label: String, val month: Int = 0) {
+    ROLLING("Последние 3 месяца"),
+    WINTER("Зима", 12), SPRING("Весна", 3), SUMMER("Лето", 6), AUTUMN("Осень", 9),
+    CALENDAR("Календарный квартал");
+
+    fun start(anchor: LocalDate): LocalDate = when (this) {
+        ROLLING -> anchor.withDayOfMonth(1).minusMonths(2)
+        CALENDAR -> Interval.QUARTER.start(anchor)
+        else -> LocalDate.of(anchor.year, month, 1)
+    }
+
+    companion object {
+        fun season(start: LocalDate) = entries.first { it.month == start.monthValue }
+    }
 }
 
 private data class Totals(val groupCount: Int, val personalCount: Int, val group: Long, val personal: Long) {
@@ -43,19 +60,21 @@ private fun List<Visit>.totals(): Totals {
 private data class Bucket(val date: LocalDate, val totals: Totals)
 
 private enum class Interval {
-    DAY, WEEK, MONTH;
+    DAY, WEEK, MONTH, QUARTER;
 
     val detailPeriod: Period
         get() = when (this) {
             DAY -> Period.DAY
             WEEK -> Period.WEEK
             MONTH -> Period.MONTH
+            QUARTER -> Period.QUARTER
         }
 
     fun start(date: LocalDate): LocalDate = when (this) {
         DAY -> date
         WEEK -> date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
         MONTH -> date.withDayOfMonth(1)
+        QUARTER -> date.withDayOfMonth(1).withMonth((date.monthValue - 1) / 3 * 3 + 1)
     }
 
 }
@@ -77,11 +96,12 @@ private val fullDate = DateTimeFormatter.ofPattern("dd.MM.yyyy", russian)
 private val shortMonth = DateTimeFormatter.ofPattern("LLL", russian)
 private val fullMonth = DateTimeFormatter.ofPattern("LLLL yyyy", russian)
 
-private fun bucketLabel(date: LocalDate, interval: Interval, from: LocalDate, to: LocalDate, compact: Boolean = false): String =
+private fun bucketLabel(date: LocalDate, interval: Interval, compact: Boolean = false): String =
     when (interval) {
         Interval.DAY -> date.format(if (compact) shortDate else fullDate)
-        Interval.WEEK -> "${maxOf(date, from).format(shortDate)}–${minOf(date.plusDays(6), to).format(shortDate)}"
+        Interval.WEEK -> "${date.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)}-я нед."
         Interval.MONTH -> date.format(if (compact) shortMonth else fullMonth)
+        Interval.QUARTER -> "${date.get(IsoFields.QUARTER_OF_YEAR)} кв." + if (compact) "" else " ${date.year}"
     }
 
 @Composable
@@ -92,6 +112,7 @@ internal fun Statistics(visits: List<Visit>, modifier: Modifier, clientName: Str
     var toText by rememberSaveable { mutableStateOf(LocalDate.now().toString()) }
     var view by rememberSaveable { mutableIntStateOf(0) }
     var metricIndex by rememberSaveable { mutableIntStateOf(0) }
+    var quarterMode by rememberSaveable { mutableStateOf(QuarterMode.ROLLING) }
     val metric = Metric.entries[metricIndex]
     val anchor = LocalDate.parse(anchorText)
     val period = Period.entries[periodIndex]
@@ -102,17 +123,15 @@ internal fun Statistics(visits: List<Visit>, modifier: Modifier, clientName: Str
             start to start.plusDays(6)
         }
         Period.MONTH -> anchor.withDayOfMonth(1) to anchor.withDayOfMonth(anchor.lengthOfMonth())
-        Period.QUARTER -> {
-            val start = anchor.withDayOfMonth(1).withMonth((anchor.monthValue - 1) / 3 * 3 + 1)
-            start to start.plusMonths(3).minusDays(1)
-        }
+        Period.QUARTER -> quarterMode.start(anchor).let { it to it.plusMonths(3).minusDays(1) }
         Period.YEAR -> anchor.withDayOfYear(1) to anchor.withMonth(12).withDayOfMonth(31)
         Period.CUSTOM -> LocalDate.parse(fromText) to LocalDate.parse(toText)
     }
     val interval = when (period) {
         Period.DAY, Period.WEEK -> Interval.DAY
-        Period.MONTH, Period.QUARTER -> Interval.WEEK
-        Period.YEAR -> Interval.MONTH
+        Period.MONTH -> Interval.WEEK
+        Period.QUARTER -> Interval.MONTH
+        Period.YEAR -> Interval.QUARTER
         Period.CUSTOM -> {
             val days = ChronoUnit.DAYS.between(from, to) + 1
             when {
@@ -129,15 +148,62 @@ internal fun Statistics(visits: List<Visit>, modifier: Modifier, clientName: Str
             .toSortedMap()
             .map { (date, visits) -> Bucket(date, visits.totals()) }
     }
+    val periodTitle = when (period) {
+        Period.DAY -> anchor.format(fullDate)
+        Period.WEEK -> "${from.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR)}-я неделя, ${from.plusDays(3).format(fullMonth)}"
+        Period.MONTH -> anchor.format(fullMonth)
+        Period.QUARTER -> when (quarterMode) {
+            QuarterMode.ROLLING -> quarterMode.label
+            QuarterMode.CALENDAR -> "${from.get(IsoFields.QUARTER_OF_YEAR)} квартал ${from.year}"
+            else -> "${quarterMode.label} ${from.year}"
+        }
+        Period.YEAR -> anchor.year.toString()
+        Period.CUSTOM -> period.label
+    }
+
+    fun movePeriod(direction: Long) {
+        val nextAnchor = when (period) {
+            Period.DAY -> anchor.plusDays(direction)
+            Period.WEEK -> anchor.plusWeeks(direction)
+            Period.MONTH -> anchor.plusMonths(direction)
+            Period.YEAR -> anchor.plusYears(direction)
+            Period.QUARTER -> {
+                if (quarterMode.month == 0) {
+                    anchor.plusMonths(3 * direction)
+                } else {
+                    val nextSeason = from.plusMonths(3 * direction)
+                    quarterMode = QuarterMode.season(nextSeason)
+                    nextSeason
+                }
+            }
+            Period.CUSTOM -> {
+                val shift = (ChronoUnit.DAYS.between(from, to) + 1) * direction
+                fromText = from.plusDays(shift).toString()
+                toText = to.plusDays(shift).toString()
+                return
+            }
+        }
+        anchorText = nextAnchor.toString()
+    }
+
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         if (clientName != null) {
             item { Text(clientName, style = MaterialTheme.typography.headlineSmall) }
         }
         item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                MenuChoice(Period.entries.map(Period::label), periodIndex, Modifier.weight(1f)) { periodIndex = it }
-                MenuChoice(listOf("График", "Таблица"), view, Modifier.weight(1f)) { view = it }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { movePeriod(-1) }, modifier = Modifier.semantics {
+                    contentDescription = "Предыдущий период"
+                }) { Text("‹", style = MaterialTheme.typography.headlineSmall) }
+                MenuChoice(Period.entries.map(Period::label), periodIndex, Modifier.weight(1f)) {
+                    periodIndex = it
+                    if (Period.entries[it] == Period.QUARTER) quarterMode = QuarterMode.ROLLING
+                }
+                IconButton(onClick = { movePeriod(1) }, modifier = Modifier.semantics {
+                    contentDescription = "Следующий период"
+                }) { Text("›", style = MaterialTheme.typography.headlineSmall) }
             }
+            MenuChoice(listOf("График", "Таблица"), view) { view = it }
             if (period == Period.CUSTOM) {
                 Column {
                     DateButton(from, "С ${from.format(DateTimeFormatter.ofPattern("dd.MM.yyyy"))}") {
@@ -149,10 +215,18 @@ internal fun Statistics(visits: List<Visit>, modifier: Modifier, clientName: Str
                         if (it < from) fromText = it.toString()
                     }
                 }
+            } else if (period == Period.DAY) {
+                DateButton(anchor, periodTitle) { anchorText = it.toString() }
+            } else if (period == Period.QUARTER) {
+                val choices = QuarterMode.entries.filter { it != QuarterMode.CALENDAR || quarterMode == it }
+                MenuChoice(choices.map { if (it == quarterMode) periodTitle else it.label }, choices.indexOf(quarterMode)) {
+                    quarterMode = choices[it]
+                }
+                if (quarterMode == QuarterMode.ROLLING) {
+                    Text("${from.format(fullMonth)} — ${to.format(fullMonth)}", style = MaterialTheme.typography.bodyMedium)
+                }
             } else {
-                DateButton(anchor, onChange = { anchorText = it.toString() })
-                Text(if (from == to) from.toString() else "$from — $to",
-                    style = MaterialTheme.typography.bodyMedium)
+                Text(periodTitle, style = MaterialTheme.typography.titleMedium)
             }
         }
         item {
@@ -170,7 +244,7 @@ internal fun Statistics(visits: List<Visit>, modifier: Modifier, clientName: Str
             item { TableRow("Период", "Групповые", "Персональные", "Всего") }
             items(buckets, key = { it.date }) { bucket ->
                 val data = bucket.totals
-                TableRow(bucketLabel(bucket.date, interval, from, to),
+                TableRow(bucketLabel(bucket.date, interval),
                     "${money(data.group)}\n${data.groupCount} пос.",
                     "${money(data.personal)}\n${data.personalCount} пос.",
                     "${money(data.amount)}\n${data.count} пос.")
@@ -184,11 +258,12 @@ internal fun Statistics(visits: List<Visit>, modifier: Modifier, clientName: Str
                     BarChart(
                         buckets,
                         metric,
-                        label = { bucketLabel(it, interval, from, to, compact = true) },
-                        accessibleLabel = { bucketLabel(it, interval, from, to) },
+                        label = { bucketLabel(it, interval, compact = true) },
+                        accessibleLabel = { bucketLabel(it, interval) },
                         onBucketClick = if (period == Period.DAY) null else { date ->
                             anchorText = maxOf(date, from).toString()
                             periodIndex = interval.detailPeriod.ordinal
+                            if (interval == Interval.QUARTER) quarterMode = QuarterMode.CALENDAR
                         }
                     )
                 }
